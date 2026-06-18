@@ -431,7 +431,13 @@ defmodule ExTURN.Client do
     {:channel_expired, peer_addr, client}
   end
 
-  defp handle_channel_data(client, <<channel_number::16, len::16, data::binary-size(len)>>) do
+  # Trailing bytes after the application data are RFC 5766 §11.5 padding (over
+  # UDP a ChannelData message MAY be padded to a 4-byte boundary, which some TURN
+  # servers do); they are not part of the relayed payload and are ignored.
+  defp handle_channel_data(
+         client,
+         <<channel_number::16, len::16, data::binary-size(len), _padding::binary>>
+       ) do
     case Map.get(client.channel_addr, channel_number) do
       nil ->
         Logger.debug("""
