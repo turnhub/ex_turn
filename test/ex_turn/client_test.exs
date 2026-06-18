@@ -388,6 +388,27 @@ defmodule ExTURN.ClientTest do
                Client.handle_message(client, msg)
     end
 
+    test "with channel and RFC 5766 padding" do
+      {:ok, client} = Client.new(@turn_uri, @username, @password)
+      client = allocate(client)
+      client = create_permission(client, @peer_ip)
+      client = create_channel(client, @peer_ip, @peer_port)
+
+      [channel_no] = Map.keys(client.channel_addr)
+
+      # RFC 5766 §11.5: over UDP a ChannelData message MAY be padded to a 4-byte
+      # boundary, and some TURN servers (e.g. Cloudflare) do. A payload length
+      # that is not a multiple of 4 means trailing (non-zero) padding bytes that
+      # are not part of the application data.
+      payload = "RFC 5766!"
+      data = <<channel_no::16, byte_size(payload)::16, payload::binary, 0xB6, 0x14, 0x0A>>
+
+      msg = {:socket_data, @turn_ip, @turn_port, data}
+
+      assert {:data, {@peer_ip, @peer_port}, ^payload, %Client{}} =
+               Client.handle_message(client, msg)
+    end
+
     test "without permission" do
       {:ok, client} = Client.new(@turn_uri, @username, @password)
       client = allocate(client)
