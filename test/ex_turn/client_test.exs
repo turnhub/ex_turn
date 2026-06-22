@@ -88,6 +88,63 @@ defmodule ExTURN.ClientTest do
     assert {:ok, %Nonce{value: @new_nonce}} = Message.get_attribute(new_req, Nonce)
   end
 
+  describe "transaction retransmission" do
+    test "retransmits the same request on timeout instead of failing" do
+      {:ok, client} = Client.new(@turn_uri, @username, @password)
+      {:send, _dst, data, client} = Client.allocate(client)
+      {:ok, %{transaction_id: t_id}} = Message.decode(data)
+
+      assert {:send, {@turn_ip, @turn_port}, ^data, client} =
+               Client.handle_message(client, {:transaction_timeout, t_id})
+
+      assert client.state != :error
+    end
+
+    test "doubles the RTO on each retransmission" do
+      {:ok, client} = Client.new(@turn_uri, @username, @password)
+      {:send, _dst, data, client} = Client.allocate(client)
+      {:ok, %{transaction_id: t_id}} = Message.decode(data)
+
+      assert %{rto: rto0} = client.transactions[t_id]
+
+      {:send, _dst, _data, client} = Client.handle_message(client, {:transaction_timeout, t_id})
+      assert %{rto: rto1} = client.transactions[t_id]
+
+      {:send, _dst, _data, client} = Client.handle_message(client, {:transaction_timeout, t_id})
+      assert %{rto: rto2} = client.transactions[t_id]
+
+      assert rto1 == rto0 * 2
+      assert rto2 == rto1 * 2
+    end
+
+    test "fails the transaction after exhausting retransmissions" do
+      {:ok, client} = Client.new(@turn_uri, @username, @password)
+      {:send, _dst, data, client} = Client.allocate(client)
+      {:ok, %{transaction_id: t_id}} = Message.decode(data)
+
+      {sends, result} = drain_transaction(client, t_id)
+
+      # every retransmission re-sends the exact same datagram (same transaction id)
+      assert sends != []
+      assert Enum.all?(sends, &(&1 == data))
+      assert {:error, :allocate_request_timeout, errored} = result
+      assert errored.state == :error
+    end
+
+    test "ignores a timeout for an already-answered transaction" do
+      {:ok, client} = Client.new(@turn_uri, @username, @password)
+      {:send, _dst, data, client} = Client.allocate(client)
+      {:ok, %{transaction_id: t_id} = req} = Message.decode(data)
+
+      # the 401 answer pops the original transaction and starts the authed one
+      resp = {:socket_data, client.turn_ip, client.turn_port, allocate_error_response(req)}
+      {:send, _dst, _data, client} = Client.handle_message(client, resp)
+
+      # the original transaction's late timeout is a no-op
+      assert {:ok, ^client} = Client.handle_message(client, {:transaction_timeout, t_id})
+    end
+  end
+
   describe "close/1" do
     test "state :new transitions to :error without sending" do
       {:ok, client} = Client.new(@turn_uri, @username, @password)
@@ -198,6 +255,22 @@ defmodule ExTURN.ClientTest do
       {:ok, client} = Client.new(@turn_uri, @username, @password)
       client = allocate(client)
       create_permission(client, @peer_ip)
+    end
+
+    test "create error response transitions the client to :error" do
+      {:ok, client} = Client.new(@turn_uri, @username, @password)
+      client = allocate(client)
+
+      {:send, _dst, data, client} = Client.create_permission(client, @peer_ip)
+      {:ok, req} = Message.decode(data)
+
+      resp = insufficient_capacity_error_response(req)
+      resp = {:socket_data, client.turn_ip, client.turn_port, resp}
+
+      assert {:error, :failed_to_create_permission, errored} =
+               Client.handle_message(client, resp)
+
+      assert errored.state == :error
     end
 
     test "refresh success response" do
@@ -433,6 +506,19 @@ defmodule ExTURN.ClientTest do
 
       client = %{client | state: :error}
       assert {:error, :invalid_state, ^client} = Client.handle_message(client, msg)
+    end
+  end
+
+  # Fires transaction-timeout messages until the client either fails the
+  # transaction or we hit a safety bound, returning the retransmitted datagrams
+  # and the terminal result.
+  defp drain_transaction(client, t_id, sends \\ []) do
+    case Client.handle_message(client, {:transaction_timeout, t_id}) do
+      {:send, _dst, data, client} when length(sends) < 20 ->
+        drain_transaction(client, t_id, sends ++ [data])
+
+      result ->
+        {sends, result}
     end
   end
 

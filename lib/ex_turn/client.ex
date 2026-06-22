@@ -97,7 +97,13 @@ defmodule ExTURN.Client do
           realm: binary(),
           nonce: binary(),
           key: binary(),
-          transactions: %{(transaction_id :: integer()) => ExSTUN.Message.t()},
+          transactions: %{
+            (transaction_id :: integer()) => %{
+              req: ExSTUN.Message.t(),
+              rto: pos_integer(),
+              retransmissions: non_neg_integer()
+            }
+          },
           permissions: %{
             :inet.ip_address() => %{:refresh_timer => reference(), :exp_timer => reference()}
           },
@@ -128,7 +134,13 @@ defmodule ExTURN.Client do
   # Channel lifetime lasts for 10 minutes. See RFC 5766 sec. 11.
   @channel_lifetime_ms 10 * 60 * 1000
 
-  @transaction_timeout 1000
+  # RFC 8489 §6.2.1 transaction retransmission: on timeout, resend the request
+  # with an exponentially growing interval (as pion/aioice/libwebrtc do) so a
+  # single lost request or response does not fail the transaction. With these
+  # defaults a request is retransmitted at 0.5s, 1.5s and 3.5s and the
+  # transaction fails ~7.5s after the first send (within ICE's gathering budget).
+  @initial_rto_ms 500
+  @max_retransmissions 3
 
   # This macro is used to flush mailbox after an allocation, permission or channel has been refreshed.
   # In fact, this should never happen as we send refresh requests a few minutes before
@@ -192,7 +204,7 @@ defmodule ExTURN.Client do
     # See RFC 5766 sec. 11.
 
     tr =
-      Enum.find(client.transactions, fn {_id, msg} ->
+      Enum.find(client.transactions, fn {_id, %{req: msg}} ->
         if msg.type.class == :request and msg.type.method == :channel_bind do
           {:ok, xor_addr} = Message.get_attribute(msg, XORPeerAddress)
           xor_addr.address == ip and xor_addr.port == port
@@ -376,12 +388,20 @@ defmodule ExTURN.Client do
   end
 
   defp do_handle_message(client, {:transaction_timeout, t_id}) do
-    case pop_in(client.transactions[t_id]) do
-      {nil, client} ->
+    case client.transactions[t_id] do
+      nil ->
         {:ok, client}
 
-      {msg, client} ->
-        reason = String.to_atom("#{msg.type.method}_request_timeout")
+      %{retransmissions: n} = transaction when n < @max_retransmissions ->
+        rto = transaction.rto * 2
+        transaction = %{transaction | rto: rto, retransmissions: n + 1}
+        client = put_in(client.transactions[t_id], transaction)
+        notify_after(client, {:transaction_timeout, t_id}, rto)
+        {:send, {client.turn_ip, client.turn_port}, Message.encode(transaction.req), client}
+
+      %{req: req} ->
+        {_, client} = pop_in(client.transactions[t_id])
+        reason = String.to_atom("#{req.type.method}_request_timeout")
         client = %__MODULE__{client | state: :error}
         {:error, reason, client}
     end
@@ -460,7 +480,7 @@ defmodule ExTURN.Client do
   defp handle_stun_message(client, packet) do
     case Message.decode(packet) do
       {:ok, resp} when is_map_key(client.transactions, resp.transaction_id) ->
-        {req, client} = pop_in(client.transactions[resp.transaction_id])
+        {%{req: req}, client} = pop_in(client.transactions[resp.transaction_id])
 
         cond do
           resp.type.class == :error_response and
@@ -659,7 +679,7 @@ defmodule ExTURN.Client do
          %Message{type: %Type{class: :error_response, method: :create_permission}} = resp
        ) do
     with :ok <- Message.authenticate(resp, client.key),
-         {:ok, error} <- Message.get_attribute(req, ErrorCode) do
+         {:ok, error} <- Message.get_attribute(resp, ErrorCode) do
       {:ok, xor_peer_addr} = Message.get_attribute(req, XORPeerAddress)
 
       if Map.has_key?(client.permissions, xor_peer_addr.address) do
@@ -809,8 +829,9 @@ defmodule ExTURN.Client do
   end
 
   defp execute_transaction(client, req) do
-    client = put_in(client.transactions[req.transaction_id], req)
-    notify_after(client, {:transaction_timeout, req.transaction_id}, @transaction_timeout)
+    transaction = %{req: req, rto: @initial_rto_ms, retransmissions: 0}
+    client = put_in(client.transactions[req.transaction_id], transaction)
+    notify_after(client, {:transaction_timeout, req.transaction_id}, @initial_rto_ms)
     {:send, {client.turn_ip, client.turn_port}, Message.encode(req), client}
   end
 
